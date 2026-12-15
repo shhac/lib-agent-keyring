@@ -3,6 +3,7 @@
 package keyring
 
 import (
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -13,7 +14,14 @@ var errBoom = errors.New("exit status 1")
 // fakeSecurity builds a securityBackend whose `security` calls are intercepted,
 // so the arg construction and error wrapping are tested without a real keychain.
 func fakeSecurity(run func(args ...string) (string, error)) *securityBackend {
-	return &securityBackend{service: "app.paulie.test", run: run, state: func() Status { return Ready }}
+	return &securityBackend{
+		service: "app.paulie.test",
+		run:     run,
+		// Routed through the same fake, as the single argument "-i <line>", so
+		// tests that only care that a call happened need no second double.
+		runScript: func(line string) (string, error) { return run("-i", line) },
+		state:     func() Status { return Ready },
+	}
 }
 
 func TestSecurityBackend_GetSetArgs(t *testing.T) {
@@ -35,8 +43,63 @@ func TestSecurityBackend_GetSetArgs(t *testing.T) {
 	if err := b.set("acct", "s"); err != nil {
 		t.Fatal(err)
 	}
-	if lastArgs[0] != "add-generic-password" {
+	if lastArgs[0] != "-i" || !strings.HasPrefix(lastArgs[1], "add-generic-password ") {
 		t.Errorf("set args = %v", lastArgs)
+	}
+}
+
+// The secret must reach `security` on stdin, hex-encoded, and never as an
+// argument: arguments are visible to anything that can list processes.
+func TestSecurityBackend_SetKeepsTheSecretOffTheCommandLine(t *testing.T) {
+	const secret = `{"secret_access_key":"abc/def+ghi==","note":"two words"}`
+	var argCalls [][]string
+	var script string
+	b := &securityBackend{
+		service:   "app.paulie.test",
+		run:       func(args ...string) (string, error) { argCalls = append(argCalls, args); return "", nil },
+		runScript: func(line string) (string, error) { script = line; return "", nil },
+		state:     func() Status { return Ready },
+	}
+	if err := b.set(`session:my "alias"`, secret); err != nil {
+		t.Fatal(err)
+	}
+	if len(argCalls) != 0 {
+		t.Errorf("set ran security with arguments: %v", argCalls)
+	}
+	want := `add-generic-password -s "app.paulie.test" -a "session:my \"alias\"" -X ` +
+		hex.EncodeToString([]byte(secret)) + " -U\n"
+	if script != want {
+		t.Errorf("script = %q\nwant     %q", script, want)
+	}
+	if strings.Contains(script, "abc/def") {
+		t.Error("the secret appears unencoded in the script")
+	}
+}
+
+// A line break in a name would end the command and begin another.
+func TestSecurityBackend_SetRefusesANameThatCouldInjectACommand(t *testing.T) {
+	ran := false
+	b := fakeSecurity(func(...string) (string, error) { ran = true; return "", nil })
+	err := b.set("acct\ndelete-generic-password -s app.paulie.test", "s")
+	if err == nil {
+		t.Fatal("a name with a line break was accepted")
+	}
+	if ran {
+		t.Error("security was run anyway")
+	}
+}
+
+func TestSecurityBackend_SetErrorNeverEchoesTheSecret(t *testing.T) {
+	encoded := hex.EncodeToString([]byte("hunter2"))
+	b := fakeSecurity(func(...string) (string, error) {
+		return "security: bad command: add-generic-password -X " + encoded, errBoom
+	})
+	err := b.set("acct", "hunter2")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), encoded) || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("error carries the secret: %v", err)
 	}
 }
 

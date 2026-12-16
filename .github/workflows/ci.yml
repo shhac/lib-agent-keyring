@@ -7,14 +7,11 @@ on:
 
 jobs:
   ci:
-    name: build + vet + test + lint (${{ matrix.os }})
-    # macOS too: its backend is build-tagged, so nothing else compiles or
-    # tests it. Those tests use an in-memory stand-in, never a real keychain.
-    # A named macOS image: no runner ever picked up a macos-latest job here.
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: build + vet + test + lint
+    # Linux only. The macOS backend is build-tagged, so this neither compiles
+    # nor tests it: run the tests on a Mac before releasing. A macOS job was
+    # tried and never got a runner (macos-latest and macos-15, December 2026).
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6

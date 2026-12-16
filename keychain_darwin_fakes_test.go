@@ -60,7 +60,7 @@ func (m *memoryKeychain) run(args ...string) (string, error) {
 		if !found {
 			return "security: The specified item could not be found in the keychain.", errBoom
 		}
-		return value, nil
+		return securityPrints(value), nil
 	case "delete-generic-password":
 		for key := range m.items {
 			if key == itemKey(service, account) || (account == "" && strings.HasPrefix(key, service+"\x00")) {
@@ -95,4 +95,21 @@ func (m *memoryKeychain) script(line string) (string, error) {
 		return `security: unknown command "` + strings.TrimSpace(overflow) + `"`, errBoom
 	}
 	return "", nil
+}
+
+// securityPrints is what `find-generic-password -g` prints for an item:
+// attributes, then the value quoted when it is plain printable ASCII with no
+// quote or backslash, and otherwise as hex followed by an escaped rendering.
+func securityPrints(value string) string {
+	const attributes = "keychain: \"/Users/x/Library/Keychains/login.keychain-db\"\nclass: \"genp\"\nattributes:\n    \"svce\"<blob>=\"password: not this line\"\n"
+	plain := true
+	for _, c := range []byte(value) {
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			plain = false
+		}
+	}
+	if plain {
+		return attributes + `password: "` + value + `"`
+	}
+	return attributes + "password: 0x" + strings.ToUpper(hex.EncodeToString([]byte(value))) + `  "..."`
 }

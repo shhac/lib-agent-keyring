@@ -16,7 +16,7 @@ func TestSecurityBackend_GetSetArgs(t *testing.T) {
 		lastArgs = args
 		switch args[0] {
 		case "find-generic-password":
-			return "the-secret", nil
+			return securityPrints("the-secret"), nil
 		case "-i":
 			added = args[1]
 			return "", nil
@@ -161,5 +161,52 @@ func TestSetErrorNeverEchoesAnyStretchOfTheSecret(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), encoded[200:260]) {
 		t.Errorf("error carries part of the secret: %v", err)
+	}
+}
+
+// Read back byte for byte, whatever the secret is made of. Asked with -w,
+// `security` turns all but the plainest of these into hex, and the surrounding
+// spaces of the padded one were trimmed away.
+func TestSecretsOfEveryShapeReadBackExactly(t *testing.T) {
+	for _, secret := range []string{
+		"plain", "café", "two\nlines", "tab\there", "日本語", `say "hi" \ there`,
+		" lead and trail ", "c3a9", "0xc3a9", "636166c3a9", `"`, `""`, "password: x",
+		"ends with newline\n", "\x00\x01\xff",
+	} {
+		keychain := newMemoryKeychain()
+		b := keychain.backend(testService)
+		if err := b.set("acct", secret); err != nil {
+			t.Fatalf("%q: %v", secret, err)
+		}
+		if got, ok := b.get("acct"); !ok || got != secret {
+			t.Errorf("stored %q, read back %q (found=%v)", secret, got, ok)
+		}
+	}
+}
+
+func TestParsePassword(t *testing.T) {
+	tests := []struct {
+		name, out, want string
+		found           bool
+	}{
+		{"quoted", `password: "plain"`, "plain", true},
+		{"hex with its rendering", `password: 0x636166C3A9  "caf\303\251"`, "café", true},
+		{"hex with none", "password: 0xE697A5E69CACE8AA9E ", "日本語", true},
+		{"a value that is itself hex text", `password: "c3a9"`, "c3a9", true},
+		{"a value that looks like the hex form", `password: "0xc3a9"`, "0xc3a9", true},
+		{"spaces kept", `password: " padded "`, " padded ", true},
+		{"after the attributes", "class: \"genp\"\n    \"acct\"<blob>=\"password: no\"\npassword: \"yes\"", "yes", true},
+		{"windows line ending", "password: \"x\"\r", "x", true},
+		{"no password line", "class: \"genp\"", "", false},
+		{"empty", `password: ""`, "", false},
+		{"nothing after the label", "password: ", "", false},
+		{"odd hex", "password: 0xABC ", "", false},
+		{"not hex", "password: 0xZZ ", "", false},
+	}
+	for _, tt := range tests {
+		got, found := parsePassword(tt.out)
+		if got != tt.want || found != tt.found {
+			t.Errorf("%s: parsePassword = %q, %v", tt.name, got, found)
+		}
 	}
 }

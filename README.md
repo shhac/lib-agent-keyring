@@ -62,8 +62,8 @@ token, say) is stored in parts: items under `<service>.parts`, accounts
 account that names their number and the secret's SHA-256. The manifest is
 written last; a write that stops part-way reads back as not found. `Get`,
 `Delete` and `DeleteAll` handle both shapes, and a short secret is still one
-raw item. Values that are not printable ASCII come back from `security` as
-hex; store such a secret encoded.
+raw item. A value is read back byte for byte, whatever it holds: accented
+letters, tabs, line breaks, surrounding spaces.
 
 Adding an OS is a new build-tagged file, not a conditional sprinkled through the
 methods.

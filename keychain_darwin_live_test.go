@@ -30,6 +30,17 @@ func TestLiveKeychainRoundTrip(t *testing.T) {
 			t.Errorf("size %d: read back %d bytes, found=%v", size, len(got), ok)
 		}
 	}
+	for _, secret := range []string{
+		"café", "two\nlines", "tab\there", "日本語", `say "hi" \ there`, " lead and trail ", "c3a9", "0xc3a9",
+		strings.Repeat("é", 3000),
+	} {
+		if err := k.Set("acct", secret); err != nil {
+			t.Fatalf("%q: %v", secret, err)
+		}
+		if got, ok := k.Get("acct"); !ok || got != secret {
+			t.Errorf("stored %.20q (%d bytes), read back %.20q (%d bytes)", secret, len(secret), got, len(got))
+		}
+	}
 	if err := k.Delete("acct"); err != nil {
 		t.Fatal(err)
 	}

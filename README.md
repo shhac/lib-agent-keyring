@@ -65,6 +65,9 @@ written last; a write that stops part-way reads back as not found. `Get`,
 raw item. A value is read back byte for byte, whatever it holds: accented
 letters, tabs, line breaks, surrounding spaces.
 
+An empty secret is the absence of one, on every platform: `Set(account, "")`
+removes what was stored and `Get` then reports not found.
+
 Adding an OS is a new build-tagged file, not a conditional sprinkled through the
 methods.
 

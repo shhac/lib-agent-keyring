@@ -41,6 +41,18 @@ func TestLiveKeychainRoundTrip(t *testing.T) {
 			t.Errorf("stored %.20q (%d bytes), read back %.20q (%d bytes)", secret, len(secret), got, len(got))
 		}
 	}
+	if err := k.Set("acct", ""); err != nil {
+		t.Fatalf("an empty secret: %v", err)
+	}
+	if got, ok := k.Get("acct"); ok {
+		t.Errorf("found %q after an empty Set", got)
+	}
+	if err := k.Set("acct", ""); err != nil {
+		t.Fatalf("an empty secret with nothing stored: %v", err)
+	}
+	if err := k.Set("acct", "back again"); err != nil {
+		t.Fatal(err)
+	}
 	if err := k.Delete("acct"); err != nil {
 		t.Fatal(err)
 	}

@@ -138,7 +138,7 @@ func (k *Keyring) ready() error {
 
 // Get returns the secret for account and whether it was found. A locked
 // store reports not found rather than prompting; ask Status to tell the two
-// apart.
+// apart. A secret is never empty: see Set.
 func (k *Keyring) Get(account string) (string, bool) {
 	if k.ready() != nil {
 		return "", false
@@ -147,11 +147,28 @@ func (k *Keyring) Get(account string) (string, bool) {
 }
 
 // Set stores secret for account, replacing any existing entry.
+//
+// An empty secret is the absence of one, on every platform: setting it
+// removes whatever was stored, and Get then reports not found. Get has always
+// read an empty value that way; storing one anyway left an item that could
+// be written and deleted but never read, and macOS could not store it at all.
 func (k *Keyring) Set(account, secret string) error {
 	if err := k.ready(); err != nil {
 		return err
 	}
+	if secret == "" {
+		return k.clear(account)
+	}
 	return k.backend.set(account, secret)
+}
+
+// clear removes what is stored for account, if anything is. It looks first
+// because the stores disagree on whether deleting nothing is an error.
+func (k *Keyring) clear(account string) error {
+	if _, stored := k.backend.get(account); !stored {
+		return nil
+	}
+	return k.backend.delete(account)
 }
 
 // Delete removes the secret for account.

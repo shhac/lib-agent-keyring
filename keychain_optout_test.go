@@ -131,3 +131,53 @@ func TestKeyring_Delegation(t *testing.T) {
 		t.Errorf("DeleteAll when opted out = %v, want ErrUnavailable", err)
 	}
 }
+
+// An empty secret is the absence of one: setting it clears what was there,
+// and never asks a store to delete something it does not hold.
+func TestSettingAnEmptySecretClearsTheAccount(t *testing.T) {
+	k, fb := withFake("app.test.empty", true)
+	deletes := 0
+	k.backend = countingDeletes{fb, &deletes}
+
+	if err := k.Set("never-set", ""); err != nil {
+		t.Fatalf("clearing nothing: %v", err)
+	}
+	if deletes != 0 {
+		t.Errorf("deleted %d times with nothing stored", deletes)
+	}
+
+	if err := k.Set("acct", "something"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Set("acct", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := k.Get("acct"); ok || got != "" {
+		t.Errorf("Get = %q, %v after an empty Set", got, ok)
+	}
+	if _, kept := fb.store["acct"]; kept || deletes != 1 {
+		t.Errorf("the item was kept=%v after %d deletes", kept, deletes)
+	}
+}
+
+func TestSettingAnEmptySecretNeedsAReadyStoreToo(t *testing.T) {
+	k, fb := withFake("app.test.empty", true)
+	fb.store["acct"] = "something"
+	fb.locked = true
+	if err := k.Set("acct", ""); err != ErrLocked {
+		t.Errorf("err = %v, want ErrLocked", err)
+	}
+	if fb.store["acct"] != "something" {
+		t.Error("a locked store was changed")
+	}
+}
+
+type countingDeletes struct {
+	*fakeBackend
+	count *int
+}
+
+func (b countingDeletes) delete(account string) error {
+	*b.count++
+	return b.fakeBackend.delete(account)
+}

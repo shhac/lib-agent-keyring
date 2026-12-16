@@ -63,8 +63,11 @@ func TestSecurityBackend_SetKeepsTheSecretOffTheCommandLine(t *testing.T) {
 	if err := b.set(`session:my "alias"`, secret); err != nil {
 		t.Fatal(err)
 	}
-	if len(argCalls) != 0 {
-		t.Errorf("set ran security with arguments: %v", argCalls)
+	for _, call := range argCalls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "abc/def") || strings.Contains(joined, hex.EncodeToString([]byte(secret))) {
+			t.Errorf("the secret was passed as an argument: %v", call)
+		}
 	}
 	want := `add-generic-password -s "app.paulie.test" -a "session:my \"alias\"" -X ` +
 		hex.EncodeToString([]byte(secret)) + " -U\n"
@@ -104,13 +107,18 @@ func TestSecurityBackend_SetErrorNeverEchoesTheSecret(t *testing.T) {
 }
 
 func TestSecurityBackend_DeleteArgs(t *testing.T) {
-	var lastArgs []string
-	b := fakeSecurity(func(args ...string) (string, error) { lastArgs = args; return "", nil })
+	var firstArgs []string
+	b := fakeSecurity(func(args ...string) (string, error) {
+		if args[0] == "delete-generic-password" && firstArgs == nil {
+			firstArgs = args
+		}
+		return "", nil
+	})
 	if err := b.delete("acct"); err != nil {
 		t.Fatal(err)
 	}
-	if lastArgs[0] != "delete-generic-password" || lastArgs[2] != "app.paulie.test" || lastArgs[4] != "acct" {
-		t.Errorf("delete args = %v", lastArgs)
+	if firstArgs[0] != "delete-generic-password" || firstArgs[2] != "app.paulie.test" || firstArgs[4] != "acct" {
+		t.Errorf("delete args = %v", firstArgs)
 	}
 }
 
@@ -147,7 +155,7 @@ func TestSecurityBackend_DeleteAllLoopsUntilEmpty(t *testing.T) {
 	if err := b.deleteAll(); err != nil {
 		t.Fatalf("deleteAll = %v", err)
 	}
-	if calls != 4 {
-		t.Errorf("deleteAll made %d calls, want 4 (3 deletes + terminating miss)", calls)
+	if calls != 5 {
+		t.Errorf("deleteAll made %d calls, want 5 (3 deletes + terminating miss, then a miss for the parts service)", calls)
 	}
 }

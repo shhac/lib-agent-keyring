@@ -55,6 +55,16 @@ state cannot be read without asking it for something.
 | Windows | Credential Manager, via `go-keyring` |
 | other | no-op: `Available()` is false → file fallback |
 
+On macOS a secret reaches `security` on stdin, never as an argument. One such
+command holds about 2 KB, so a longer secret (an OAuth session with a refresh
+token, say) is stored in parts: items under `<service>.parts`, accounts
+`<account>/0`, `<account>/1`, …, with a manifest under the real service and
+account that names their number and the secret's SHA-256. The manifest is
+written last; a write that stops part-way reads back as not found. `Get`,
+`Delete` and `DeleteAll` handle both shapes, and a short secret is still one
+raw item. Values that are not printable ASCII come back from `security` as
+hex; store such a secret encoded.
+
 Adding an OS is a new build-tagged file, not a conditional sprinkled through the
 methods.
 

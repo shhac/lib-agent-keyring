@@ -38,7 +38,18 @@ func (b *securityBackend) status() Status { return b.state() }
 func hostStatus() Status { return defaultKeychainStatus() }
 
 func (b *securityBackend) get(account string) (string, bool) {
-	v, err := b.run("find-generic-password", "-s", b.service, "-a", account, "-w")
+	v, ok := b.find(b.service, account)
+	if !ok {
+		return "", false
+	}
+	if manifest, split := parseManifest(v); split {
+		return b.joinParts(account, manifest)
+	}
+	return v, true
+}
+
+func (b *securityBackend) find(service, account string) (string, bool) {
+	v, err := b.run("find-generic-password", "-s", service, "-a", account, "-w")
 	if err != nil || v == "" {
 		return "", false
 	}
@@ -52,28 +63,71 @@ func (b *securityBackend) get(account string) (string, bool) {
 // its command from stdin instead, and -X takes the value as hex, which stores
 // the same raw bytes -w would (so items written either way read back the same)
 // and needs no quoting however the secret is shaped.
+//
+// A secret too long for one such command is split across several items (see
+// keychain_darwin_parts.go).
 func (b *securityBackend) set(account, secret string) error {
-	service, err := quoteSecurityArg(b.service)
+	line, err := addCommand(b.service, account, secret)
 	if err != nil {
 		return keyringErr("store secret", b.service, account, "", err)
+	}
+	before := b.partCount(account)
+	if len(line) > maxScriptLine {
+		return b.setInParts(account, secret, before)
+	}
+	if err := b.runAdd(b.service, account, line, secret); err != nil {
+		return err
+	}
+	b.deleteParts(account, 0, before)
+	return nil
+}
+
+// maxScriptLine is the longest command `security -i` is given. It reads each
+// line into a 4096-byte buffer and treats what does not fit as the next
+// command: the secret is stored cut short, and the remainder comes back in an
+// "unknown command" diagnostic.
+const maxScriptLine = 4000
+
+// addCommand is the `security -i` line that stores secret under service and
+// account, replacing what is there.
+func addCommand(service, account, secret string) (string, error) {
+	quotedService, err := quoteSecurityArg(service)
+	if err != nil {
+		return "", err
 	}
 	quotedAccount, err := quoteSecurityArg(account)
 	if err != nil {
-		return keyringErr("store secret", b.service, account, "", err)
+		return "", err
 	}
-	encoded := hex.EncodeToString([]byte(secret))
-	line := "add-generic-password -s " + service + " -a " + quotedAccount + " -X " + encoded + " -U\n"
+	return "add-generic-password -s " + quotedService + " -a " + quotedAccount +
+		" -X " + hex.EncodeToString([]byte(secret)) + " -U\n", nil
+}
 
+func (b *securityBackend) runAdd(service, account, line, secret string) error {
 	out, err := b.runScript(line)
 	if err != nil {
-		// Never observed, but the diagnostic is about to be put in an error
-		// message, and an echo of the command would carry the secret with it.
-		if strings.Contains(out, encoded) {
-			out = ""
-		}
-		return keyringErr("store secret", b.service, account, out, err)
+		return keyringErr("store secret", service, account, withoutSecret(out, secret), err)
 	}
 	return nil
+}
+
+// withoutSecret drops a diagnostic that repeats any stretch of the secret as
+// it was sent, since the diagnostic is about to be put in an error message.
+func withoutSecret(out, secret string) string {
+	const stretch = 16
+	encoded := hex.EncodeToString([]byte(secret))
+	if len(encoded) <= stretch {
+		if strings.Contains(out, encoded) {
+			return ""
+		}
+		return out
+	}
+	for i := 0; i+stretch <= len(encoded); i++ {
+		if strings.Contains(out, encoded[i:i+stretch]) {
+			return ""
+		}
+	}
+	return out
 }
 
 var errUnquotable = errors.New("name contains a line break or control character")
@@ -93,22 +147,28 @@ func quoteSecurityArg(arg string) (string, error) {
 }
 
 func (b *securityBackend) delete(account string) error {
+	parts := b.partCount(account)
 	out, err := b.run("delete-generic-password", "-s", b.service, "-a", account)
 	if err != nil {
 		return keyringErr("delete secret", b.service, account, out, err)
 	}
+	b.deleteParts(account, 0, parts)
 	return nil
 }
 
-// deleteAll removes every item under the service. The `security` CLI deletes one
-// matching item per call, so this loops until none remain (it reports an error
-// once the service is empty, the expected terminator).
+// deleteAll removes every item under the service, and every part of a split
+// secret. The `security` CLI deletes one matching item per call, so this loops
+// until none remain (it reports an error once the service is empty, the
+// expected terminator).
 func (b *securityBackend) deleteAll() error {
-	for {
-		if _, err := b.run("delete-generic-password", "-s", b.service); err != nil {
-			return nil
+	for _, service := range []string{b.service, b.partsService()} {
+		for {
+			if _, err := b.run("delete-generic-password", "-s", service); err != nil {
+				break
+			}
 		}
 	}
+	return nil
 }
 
 // runSecurity invokes the macOS `security` CLI. It uses CombinedOutput so the

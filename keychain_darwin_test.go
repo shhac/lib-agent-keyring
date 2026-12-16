@@ -9,29 +9,19 @@ import (
 	"testing"
 )
 
-var errBoom = errors.New("exit status 1")
-
-// fakeSecurity builds a securityBackend whose `security` calls are intercepted,
-// so the arg construction and error wrapping are tested without a real keychain.
-func fakeSecurity(run func(args ...string) (string, error)) *securityBackend {
-	return &securityBackend{
-		service: "app.paulie.test",
-		run:     run,
-		// Routed through the same fake, as the single argument "-i <line>", so
-		// tests that only care that a call happened need no second double.
-		runScript: func(line string) (string, error) { return run("-i", line) },
-		state:     func() Status { return Ready },
-	}
-}
-
 func TestSecurityBackend_GetSetArgs(t *testing.T) {
 	var lastArgs []string
+	var added string
 	b := fakeSecurity(func(args ...string) (string, error) {
 		lastArgs = args
-		if args[0] == "find-generic-password" {
+		switch args[0] {
+		case "find-generic-password":
 			return "the-secret", nil
+		case "-i":
+			added = args[1]
+			return "", nil
 		}
-		return "", nil
+		return "security: could not be found", errBoom
 	})
 
 	if v, ok := b.get("acct"); !ok || v != "the-secret" {
@@ -43,8 +33,8 @@ func TestSecurityBackend_GetSetArgs(t *testing.T) {
 	if err := b.set("acct", "s"); err != nil {
 		t.Fatal(err)
 	}
-	if lastArgs[0] != "-i" || !strings.HasPrefix(lastArgs[1], "add-generic-password ") {
-		t.Errorf("set args = %v", lastArgs)
+	if added == "" || !strings.HasPrefix(added, "add-generic-password ") {
+		t.Errorf("set ran %q", added)
 	}
 }
 
@@ -54,12 +44,9 @@ func TestSecurityBackend_SetKeepsTheSecretOffTheCommandLine(t *testing.T) {
 	const secret = `{"secret_access_key":"abc/def+ghi==","note":"two words"}`
 	var argCalls [][]string
 	var script string
-	b := &securityBackend{
-		service:   "app.paulie.test",
-		run:       func(args ...string) (string, error) { argCalls = append(argCalls, args); return "", nil },
-		runScript: func(line string) (string, error) { script = line; return "", nil },
-		state:     func() Status { return Ready },
-	}
+	b := testBackend(testService,
+		func(args ...string) (string, error) { argCalls = append(argCalls, args); return "", errBoom },
+		func(line string) (string, error) { script = line; return "", nil })
 	if err := b.set(`session:my "alias"`, secret); err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +143,23 @@ func TestSecurityBackend_DeleteAllLoopsUntilEmpty(t *testing.T) {
 		t.Fatalf("deleteAll = %v", err)
 	}
 	if calls != 5 {
-		t.Errorf("deleteAll made %d calls, want 5 (3 deletes + terminating miss, then a miss for the parts service)", calls)
+		t.Errorf("deleteAll made %d calls, want 5 (3 deletes and the miss that ends them, then a miss for the parts service)", calls)
+	}
+}
+
+// The fault as it happened: the diagnostic held the tail of the secret, not
+// all of it, so a check for the whole secret let it through.
+func TestSetErrorNeverEchoesAnyStretchOfTheSecret(t *testing.T) {
+	secret := secretOf(300)
+	encoded := hex.EncodeToString([]byte(secret))
+	b := fakeSecurity(func(...string) (string, error) {
+		return `security: unknown command "` + encoded[200:] + `"`, errBoom
+	})
+	err := b.set("acct", secret)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), encoded[200:260]) {
+		t.Errorf("error carries part of the secret: %v", err)
 	}
 }

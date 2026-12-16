@@ -3,100 +3,26 @@
 package keyring
 
 import (
-	"encoding/hex"
-	"os"
+	"errors"
 	"strings"
 	"testing"
 )
-
-// memoryKeychain behaves like `security` against a keychain held in memory,
-// including the fault this file exists for: `security -i` reads 4096 bytes of
-// a line, runs that, and reports the rest as an unknown command.
-type memoryKeychain struct {
-	items map[string]string
-	// failAfter makes every add past this many fail, for a write that stops
-	// part-way. Zero never fails.
-	failAfter, adds int
-}
-
-func newMemoryKeychain() *memoryKeychain {
-	return &memoryKeychain{items: map[string]string{}}
-}
-
-func (m *memoryKeychain) backend(service string) *securityBackend {
-	return &securityBackend{service: service, run: m.run, runScript: m.script, state: func() Status { return Ready }}
-}
-
-func itemKey(service, account string) string { return service + "\x00" + account }
-
-func (m *memoryKeychain) run(args ...string) (string, error) {
-	flag := func(name string) string {
-		for i := 1; i+1 < len(args); i++ {
-			if args[i] == name {
-				return args[i+1]
-			}
-		}
-		return ""
-	}
-	service, account := flag("-s"), flag("-a")
-	switch args[0] {
-	case "find-generic-password":
-		value, found := m.items[itemKey(service, account)]
-		if !found {
-			return "security: The specified item could not be found in the keychain.", errBoom
-		}
-		return value, nil
-	case "delete-generic-password":
-		for key := range m.items {
-			if key == itemKey(service, account) || (account == "" && strings.HasPrefix(key, service+"\x00")) {
-				delete(m.items, key)
-				return "", nil
-			}
-		}
-		return "security: The specified item could not be found in the keychain.", errBoom
-	}
-	return "security: unknown command", errBoom
-}
-
-const securityLineBuffer = 4096
-
-func (m *memoryKeychain) script(line string) (string, error) {
-	m.adds++
-	if m.failAfter > 0 && m.adds > m.failAfter {
-		return "security: SecKeychainItemCreateFromContent: write permission denied", errBoom
-	}
-	overflow := ""
-	if len(line) > securityLineBuffer-1 {
-		line, overflow = line[:securityLineBuffer-1], line[securityLineBuffer-1:]
-	}
-	fields := strings.Fields(line)
-	// add-generic-password -s "svc" -a "acct" -X <hex> -U
-	value, err := hex.DecodeString(strings.TrimSuffix(fields[6], "\n"))
-	if err != nil {
-		value, _ = hex.DecodeString(fields[6][:len(fields[6])-1])
-	}
-	m.items[itemKey(strings.Trim(fields[2], `"`), strings.Trim(fields[4], `"`))] = string(value)
-	if overflow != "" {
-		return `security: unknown command "` + strings.TrimSpace(overflow) + `"`, errBoom
-	}
-	return "", nil
-}
 
 func secretOf(size int) string {
 	var b strings.Builder
 	for i := 0; b.Len() < size; i++ {
 		b.WriteString(`{"refresh_token":"ver:1-hint:`)
 		b.WriteString(strings.Repeat("é/+=", i%7+1))
-		b.WriteString("\"} \n")
+		b.WriteString("\"}.")
 	}
 	return b.String()[:size]
 }
 
 func TestSecretsOfEverySizeReadBackWhole(t *testing.T) {
-	for _, size := range []int{1, 1900, 1960, 1961, 2014, 2100, 4096, 9000, 60000} {
+	for _, size := range []int{1, 1900, 2014, 2100, 4096, 9000, 60000} {
 		keychain := newMemoryKeychain()
-		b := keychain.backend("app.paulie.test")
-		secret := strings.TrimSpace(secretOf(size))
+		b := keychain.backend(testService)
+		secret := secretOf(size)
 		if err := b.set("acct", secret); err != nil {
 			t.Fatalf("size %d: set: %v", size, err)
 		}
@@ -110,10 +36,10 @@ func TestSecretsOfEverySizeReadBackWhole(t *testing.T) {
 // tools still read it.
 func TestAShortSecretIsOneRawItem(t *testing.T) {
 	keychain := newMemoryKeychain()
-	if err := keychain.backend("app.paulie.test").set("acct", "hunter2"); err != nil {
+	if err := keychain.backend(testService).set("acct", "hunter2"); err != nil {
 		t.Fatal(err)
 	}
-	if len(keychain.items) != 1 || keychain.items[itemKey("app.paulie.test", "acct")] != "hunter2" {
+	if len(keychain.items) != 1 || keychain.items[itemKey(testService, "acct")] != "hunter2" {
 		t.Errorf("items = %v", keychain.items)
 	}
 }
@@ -137,7 +63,7 @@ func TestNoCommandOutgrowsTheLineBuffer(t *testing.T) {
 
 func TestReplacingASecretLeavesNoPartsBehind(t *testing.T) {
 	keychain := newMemoryKeychain()
-	b := keychain.backend("app.paulie.test")
+	b := keychain.backend(testService)
 	steps := []struct {
 		secret    string
 		wantItems int
@@ -154,7 +80,7 @@ func TestReplacingASecretLeavesNoPartsBehind(t *testing.T) {
 		if got, ok := b.get("acct"); !ok || got != step.secret {
 			t.Fatalf("step %d: read back %d bytes, found=%v", i, len(got), ok)
 		}
-		m, split := parseManifest(keychain.items[itemKey("app.paulie.test", "acct")])
+		m, split := parseManifest(keychain.items[itemKey(testService, "acct")])
 		want := step.wantItems
 		if split {
 			want = m.parts + 1
@@ -174,7 +100,7 @@ func TestReplacingASecretLeavesNoPartsBehind(t *testing.T) {
 
 func TestDeleteAllRemovesPartsAndLeavesOtherServicesAlone(t *testing.T) {
 	keychain := newMemoryKeychain()
-	b := keychain.backend("app.paulie.test")
+	b := keychain.backend(testService)
 	other := keychain.backend("app.paulie.test.session")
 	for _, err := range []error{b.set("one", secretOf(5000)), b.set("two", "short"), other.set("kept", "theirs")} {
 		if err != nil {
@@ -193,7 +119,7 @@ func TestDeleteAllRemovesPartsAndLeavesOtherServicesAlone(t *testing.T) {
 // one cut short, and not the old one with new parts spliced in.
 func TestATornWriteReadsAsNotFound(t *testing.T) {
 	keychain := newMemoryKeychain()
-	b := keychain.backend("app.paulie.test")
+	b := keychain.backend(testService)
 	if err := b.set("acct", secretOf(9000)); err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +129,165 @@ func TestATornWriteReadsAsNotFound(t *testing.T) {
 	}
 	if got, ok := b.get("acct"); ok {
 		t.Errorf("read back %d bytes from a torn write", len(got))
+	}
+}
+
+// The last secret stored as one item, and the first stored in parts.
+func TestTheSplitFallsExactlyWhereOneCommandIsFull(t *testing.T) {
+	longest := (maxScriptLine - len(addCommand(testService, "acct", ""))) / 2
+	for _, tt := range []struct {
+		size  int
+		split bool
+	}{{longest, false}, {longest + 1, true}} {
+		keychain := newMemoryKeychain()
+		b := keychain.backend(testService)
+		secret := strings.Repeat("s", tt.size)
+		if err := b.set("acct", secret); err != nil {
+			t.Fatal(err)
+		}
+		_, split := parseManifest(keychain.items[itemKey(testService, "acct")])
+		if got, ok := b.get("acct"); split != tt.split || !ok || got != secret {
+			t.Errorf("size %d: split=%v, found=%v, read back %d bytes", tt.size, split, ok, len(got))
+		}
+	}
+}
+
+// Whatever is wrong with the parts, the answer is "not found": never some of
+// a secret, and never another one.
+func TestDamagedPartsReadAsNotFound(t *testing.T) {
+	const partCount = 7
+	other := manifest{parts: partCount, checksum: checksum("another secret")}.String()
+	tests := []struct {
+		name   string
+		damage func(items map[string]string, head, parts string)
+	}{
+		{"a part is missing", func(items map[string]string, _, parts string) { delete(items, itemKey(parts, "acct/1")) }},
+		{"a part is not base64", func(items map[string]string, _, parts string) { items[itemKey(parts, "acct/1")] = "!!!" }},
+		{"two parts are swapped", func(items map[string]string, _, parts string) {
+			first, last := itemKey(parts, "acct/0"), itemKey(parts, "acct/6")
+			items[first], items[last] = items[last], items[first]
+		}},
+		{"the manifest is another secret's", func(items map[string]string, head, _ string) { items[itemKey(head, "acct")] = other }},
+		{"the manifest counts one too few", func(items map[string]string, head, _ string) {
+			m, _ := parseManifest(items[itemKey(head, "acct")])
+			m.parts--
+			items[itemKey(head, "acct")] = m.String()
+		}},
+		{"the manifest counts one too many", func(items map[string]string, head, _ string) {
+			m, _ := parseManifest(items[itemKey(head, "acct")])
+			m.parts++
+			items[itemKey(head, "acct")] = m.String()
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			keychain := newMemoryKeychain()
+			b := keychain.backend(testService)
+			if err := b.set("acct", secretOf(9000)); err != nil {
+				t.Fatal(err)
+			}
+			if m, _ := parseManifest(keychain.items[itemKey(testService, "acct")]); m.parts != partCount {
+				t.Fatalf("the fixture is in %d parts; the cases assume %d", m.parts, partCount)
+			}
+			tt.damage(keychain.items, testService, b.partsService())
+			if got, ok := b.get("acct"); ok {
+				t.Errorf("read back %d bytes", len(got))
+			}
+		})
+	}
+}
+
+// A secret that would read back as a manifest is refused when it is stored,
+// not lost when it is read.
+func TestASecretShapedLikeAManifestIsRefused(t *testing.T) {
+	keychain := newMemoryKeychain()
+	b := keychain.backend(testService)
+	lookalike := manifest{parts: 3, checksum: checksum("x")}.String()
+	if err := b.set("acct", lookalike); err == nil {
+		t.Fatal("stored a secret that get would report as not found")
+	}
+	if len(keychain.items) != 0 {
+		t.Errorf("items = %v", keychain.items)
+	}
+}
+
+// A manifest is data from the keychain. One that is wrong, or planted, must
+// not decide how long a delete runs.
+func TestCleanupIsBoundedWhateverTheKeychainHolds(t *testing.T) {
+	calls := 0
+	b := fakeSecurity(func(args ...string) (string, error) {
+		calls++
+		if args[0] == "find-generic-password" {
+			return manifestPrefix + "999999999:" + checksum("x"), nil
+		}
+		return "", nil // every delete "succeeds", as if parts never ran out
+	})
+	if err := b.delete("acct"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.set("acct", "short"); err != nil {
+		t.Fatal(err)
+	}
+	if calls > 2*maxParts+10 {
+		t.Errorf("made %d calls", calls)
+	}
+}
+
+// Parts written by a write that never reached its manifest have nothing
+// pointing at them. The next delete, or the next write, still removes them.
+func TestPartsWithNoManifestAreStillCleanedUp(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		then func(b *securityBackend) error
+	}{
+		{"by a delete", func(b *securityBackend) error { _ = b.delete("acct"); return nil }},
+		{"by a short write", func(b *securityBackend) error { return b.set("acct", "short") }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keychain := newMemoryKeychain()
+			b := keychain.backend(testService)
+			keychain.failAfter = 3
+			if err := b.set("acct", secretOf(9000)); err == nil {
+				t.Fatal("the stopped write reported success")
+			}
+			keychain.failAfter = 0
+			if err := tt.then(b); err != nil {
+				t.Fatal(err)
+			}
+			for key := range keychain.items {
+				if strings.HasPrefix(key, b.partsService()+"\x00") {
+					t.Fatalf("a part outlived it: %q", key)
+				}
+			}
+		})
+	}
+}
+
+// The incident this file answers: a failed write of one part repeated the
+// tail of what it was sending.
+func TestAFailedPartNeverEchoesWhatItCarried(t *testing.T) {
+	keychain := newMemoryKeychain()
+	b := keychain.backend(testService)
+	sent := 0
+	var payload string
+	b.runScript = func(line string) (string, error) {
+		if sent++; sent < 3 {
+			return keychain.script(line)
+		}
+		payload = strings.Fields(line)[6]
+		return `security: unknown command "` + payload[len(payload)-200:] + `"`, errBoom
+	}
+	err := b.set("acct", secretOf(9000))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for i := 0; i+16 <= len(payload); i += 16 {
+		if strings.Contains(err.Error(), payload[i:i+16]) {
+			t.Fatalf("error carries part of the secret: %v", err)
+		}
+	}
+	if !strings.Contains(err.Error(), "acct/2") || !strings.Contains(err.Error(), b.partsService()) {
+		t.Errorf("error does not say which item failed: %v", err)
 	}
 }
 
@@ -219,6 +304,13 @@ func TestParseManifest(t *testing.T) {
 		{manifestPrefix + "0:" + checksum("x"), false},
 		{manifestPrefix + "x:" + checksum("x"), false},
 		{" " + valid, false},
+		{manifestPrefix + "+3:" + checksum("x"), false},
+		{manifestPrefix + "03:" + checksum("x"), false},
+		{manifestPrefix + "999999999:" + checksum("x"), false},
+		{manifestPrefix + "4097:" + checksum("x"), false},
+		{manifestPrefix + "4096:" + checksum("x"), true},
+		{manifestPrefix + "3:" + strings.Repeat("z", 64), false},
+		{manifestPrefix + "3:" + strings.ToUpper(checksum("x")), false},
 	}
 	for _, tt := range tests {
 		if _, split := parseManifest(tt.value); split != tt.split {
@@ -227,56 +319,16 @@ func TestParseManifest(t *testing.T) {
 	}
 }
 
-// The fault as it happened: the diagnostic held the tail of the secret, not
-// all of it, so a check for the whole secret let it through.
-func TestSetErrorNeverEchoesAnyStretchOfTheSecret(t *testing.T) {
-	secret := secretOf(300)
-	encoded := hex.EncodeToString([]byte(secret))
-	b := fakeSecurity(func(...string) (string, error) {
-		return `security: unknown command "` + encoded[200:] + `"`, errBoom
-	})
-	err := b.set("acct", secret)
-	if err == nil {
-		t.Fatal("expected error")
+func TestWhatCannotBeStoredInPartsIsRefused(t *testing.T) {
+	keychain := newMemoryKeychain()
+	b := keychain.backend(testService)
+	if err := b.set(strings.Repeat("n", 3950), secretOf(5000)); !errors.Is(err, errNameTooLong) {
+		t.Errorf("a name with no room left: %v", err)
 	}
-	if strings.Contains(err.Error(), encoded[200:260]) {
-		t.Errorf("error carries part of the secret: %v", err)
+	if err := b.set("acct", strings.Repeat("s", 8<<20)); !errors.Is(err, errTooLong) {
+		t.Errorf("an 8 MB secret: %v", err)
 	}
-}
-
-func TestANameThatLeavesNoRoomIsRefused(t *testing.T) {
-	b := newMemoryKeychain().backend("app.paulie.test")
-	if err := b.set(strings.Repeat("n", 3950), secretOf(5000)); err == nil {
-		t.Fatal("expected an error")
-	}
-}
-
-// Against the real login keychain, which is where the line limit lives. Run
-// with KEYRING_LIVE=1; it creates and removes items under a service of its own.
-func TestLiveKeychainRoundTrip(t *testing.T) {
-	if os.Getenv("KEYRING_LIVE") == "" {
-		t.Skip("set KEYRING_LIVE=1 to write to the real login keychain")
-	}
-	k := New("app.paulie.lib-agent-keyring.live-test")
-	if k.Status() != Ready {
-		t.Skipf("keychain is %v", k.Status())
-	}
-	t.Cleanup(func() { _ = k.DeleteAll() })
-	for _, size := range []int{10, 1950, 1961, 2014, 2500, 9000} {
-		// Printable ASCII, as a token or a JSON session is: `security` prints
-		// any other value back as hex, split or not.
-		secret := strings.Repeat(`{"access_token":"ver:1-hint+/=="} `, size/34+1)[:size-1] + "}"
-		if err := k.Set("acct", secret); err != nil {
-			t.Fatalf("size %d: %v", size, err)
-		}
-		if got, ok := k.Get("acct"); !ok || got != secret {
-			t.Errorf("size %d: read back %d bytes, found=%v", size, len(got), ok)
-		}
-	}
-	if err := k.Delete("acct"); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := k.Get("acct"); ok {
-		t.Error("still readable after delete")
+	if len(keychain.items) != 0 {
+		t.Errorf("%d items were written anyway", len(keychain.items))
 	}
 }

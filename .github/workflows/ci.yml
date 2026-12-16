@@ -7,8 +7,13 @@ on:
 
 jobs:
   ci:
-    name: build + vet + test + lint
-    runs-on: ubuntu-latest
+    name: build + vet + test + lint (${{ matrix.os }})
+    # macOS too: its backend is build-tagged, so nothing else compiles or
+    # tests it. Those tests use an in-memory stand-in, never a real keychain.
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6

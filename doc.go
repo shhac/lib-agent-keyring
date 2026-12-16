@@ -14,6 +14,10 @@
 //		v, ok := kr.Get("token")
 //	}
 //
+// A secret is read back exactly as it was stored, whatever its length or
+// content. An empty secret is the absence of one: Set(account, "") removes what
+// was stored.
+//
 // An OS opt-out env var (AGENT_FOO_NO_KEYCHAIN, or the family-wide
 // LIB_AGENT_NO_KEYCHAIN) makes Available report false, so non-interactive hosts
 // fall back to file storage instead of blocking on a GUI prompt.
